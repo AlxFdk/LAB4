@@ -4,6 +4,7 @@ CLI-утиліта для симетричного шифрування DES (р�
 """
 
 import argparse
+import string
 import sys
 
 # Початкова перестановка (Initial Permutation, 64 -> 64 біти)
@@ -141,6 +142,90 @@ S_BOXES = (
     ),
 )
 
+# 4 слабкі ключі DES (усі 16 раундових підключів однакові; E_K(E_K(X)) = X)
+WEAK_KEYS_HEX = frozenset(
+    {
+        "0101010101010101",
+        "FEFEFEFEFEFEFEFE",
+        "E0E0E0E0F1F1F1F1",
+        "1F1F1F1F0E0E0E0E",
+    }
+)
+
+# 12 напівслабких ключів DES (6 пар K1, K2, де E_K1(E_K2(X)) = X)
+SEMI_WEAK_KEYS_HEX = frozenset(
+    {
+        "01FE01FE01FE01FE",
+        "FE01FE01FE01FE01",
+        "1FE01FE00EF10EF1",
+        "E01FE01FF10EF10E",
+        "01E001E001F101F1",
+        "E001E001F101F101",
+        "1FFE1FFE0EFE0EFE",
+        "FE1FFE1FFE0EFE0E",
+        "011F011F010E010E",
+        "1F011F010E010E01",
+        "E0FEE0FEF1FEF1FE",
+        "FEE0FEE0FEF1FEF1",
+    }
+)
+
+# Маска 56 значущих бітів ключа (обнуляє молодший біт парності в кожному байті)
+KEY_PARITY_MASK = 0xFEFEFEFEFEFEFEFE
+
+WEAK_KEYS_MASKED = frozenset(
+    int(k, 16) & KEY_PARITY_MASK for k in WEAK_KEYS_HEX
+)
+SEMI_WEAK_KEYS_MASKED = frozenset(
+    int(k, 16) & KEY_PARITY_MASK for k in SEMI_WEAK_KEYS_HEX
+)
+
+
+def check_odd_parity(key_bytes: bytes) -> list[int]:
+    """Повертає 1-базовані номери байтів, у яких порушено непарну парність."""
+    bad_bytes: list[int] = []
+    for index, byte_val in enumerate(key_bytes, start=1):
+        # За стандартом DES кількість одиничних бітів у кожному байті має бути непарною
+        if byte_val.bit_count() % 2 == 0:
+            bad_bytes.append(index)
+    return bad_bytes
+
+
+def validate_and_parse_key(key_hex: str, warn_parity: bool = True) -> bytes:
+    """
+    Перевіряє ключ DES:
+    1) рівно 16 шістнадцяткових символів (8 байтів);
+    2) перевірка бітів непарної парності кожного байта (повідомлення при порушенні);
+    3) відхилення 4 слабких і 12 напівслабких ключів.
+    """
+    if len(key_hex) != 16 or any(ch not in string.hexdigits for ch in key_hex):
+        raise ValueError(
+            "Ключ повинен містити рівно 16 шістнадцяткових символів (0-9, A-F)."
+        )
+
+    key_bytes = bytes.fromhex(key_hex)
+
+    bad_parity_positions = check_odd_parity(key_bytes)
+    if bad_parity_positions and warn_parity:
+        positions_str = ", ".join(str(pos) for pos in bad_parity_positions)
+        print(
+            f"[WARNING] Порушення непарної парності ключа у байтах: {positions_str} "
+            "(молодший біт кожного байта має доповнювати кількість одиниць до непарної).",
+            file=sys.stderr,
+        )
+
+    key_masked = int.from_bytes(key_bytes, "big") & KEY_PARITY_MASK
+    if key_masked in WEAK_KEYS_MASKED:
+        raise ValueError(
+            f"Ключ {key_hex.upper()} відхилено: це один із 4 слабких ключів DES."
+        )
+    if key_masked in SEMI_WEAK_KEYS_MASKED:
+        raise ValueError(
+            f"Ключ {key_hex.upper()} відхилено: це один із 12 напівслабких ключів DES."
+        )
+
+    return key_bytes
+
 
 def permute(block: int, table: tuple[int, ...], in_bits: int) -> int:
     """Виконує бітову перестановку за таблицею (нумерація бітів з 1 від старшого)."""
@@ -221,20 +306,21 @@ def des_decrypt_block(block: bytes, subkeys: list[int]) -> bytes:
 
 
 def run_nist_self_test() -> None:
-    """Перевіряє коректність ядра DES на еталонних тест-векторах NIST (FIPS SP 800-67)."""
+    """Перевіряє ядро DES на тест-векторах NIST та відхилення слабких/напівслабких ключів."""
     vectors = [
         (
-            bytes.fromhex("133457799BBCDFF1"),
+            "133457799BBCDFF1",
             bytes.fromhex("0123456789ABCDEF"),
             bytes.fromhex("85E813540F0AB405"),
         ),
         (
-            bytes.fromhex("0E329232EA6D0D73"),
+            "0E329232EA6D0D73",
             bytes.fromhex("8787878787878787"),
             bytes.fromhex("0000000000000000"),
         ),
     ]
-    for key, plaintext, expected_ciphertext in vectors:
+    for key_hex, plaintext, expected_ciphertext in vectors:
+        key = validate_and_parse_key(key_hex, warn_parity=False)
         subkeys = generate_subkeys(key)
         ciphertext = des_encrypt_block(plaintext, subkeys)
         if ciphertext != expected_ciphertext:
@@ -249,26 +335,44 @@ def run_nist_self_test() -> None:
                 f"отримано {decrypted.hex().upper()}"
             )
 
+    # Перевірка, що всі 4 слабкі та 12 напівслабких ключів відхиляються
+    for bad_key in WEAK_KEYS_HEX | SEMI_WEAK_KEYS_HEX:
+        try:
+            validate_and_parse_key(bad_key, warn_parity=False)
+        except ValueError:
+            continue
+        raise AssertionError(f"Слабкий/напівслабкий ключ {bad_key} не було відхилено.")
+
 
 def cmd_test(_: argparse.Namespace) -> int:
     run_nist_self_test()
-    print("NIST DES test vector: OK")
+    print("NIST DES test vectors & weak-key checks: OK")
+    return 0
+
+
+def cmd_check_key(args: argparse.Namespace) -> int:
+    key_bytes = validate_and_parse_key(args.key_hex, warn_parity=True)
+    print(f"Key {key_bytes.hex().upper()}: VALID")
     return 0
 
 
 def cmd_enc(args: argparse.Namespace) -> int:
-    raise NotImplementedError("Шифрування CBC буде додано ")
+    validate_and_parse_key(args.key_hex)
+    raise NotImplementedError("Шифрування CBC буде додано")
 
 
 def cmd_dec(args: argparse.Namespace) -> int:
+    validate_and_parse_key(args.key_hex)
     raise NotImplementedError("Розшифрування CBC буде додано")
 
 
 def cmd_mac(args: argparse.Namespace) -> int:
-    raise NotImplementedError("Обчислення CBC-MAC буде додано ")
+    validate_and_parse_key(args.key_hex)
+    raise NotImplementedError("Обчислення CBC-MAC буде додано")
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
+    validate_and_parse_key(args.key_hex)
     raise NotImplementedError("Перевірка CBC-MAC буде додана")
 
 
@@ -283,9 +387,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    # test (вбудована самоперевірка за тест-вектором NIST)
+    # test (вбудована самоперевірка ядра DES та слабких ключів)
     p_test = subparsers.add_parser("test", help="Запустити самоперевірку ядра DES (NIST)")
     p_test.set_defaults(func=cmd_test)
+
+    # check-key KEYHEX
+    p_chk = subparsers.add_parser("check-key", help="Перевірити формат, парність та стійкість ключа")
+    p_chk.add_argument("key_hex", help="Ключ (16 hex-символів)")
+    p_chk.set_defaults(func=cmd_check_key)
 
     # enc KEYHEX вхідний_файл вихідний_файл
     p_enc = subparsers.add_parser("enc", help="Зашифрувати файл у режимі DES-CBC")
