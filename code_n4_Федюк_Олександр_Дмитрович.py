@@ -4,8 +4,11 @@ CLI-утиліта для симетричного шифрування DES (р�
 """
 
 import argparse
+import os
 import string
 import sys
+
+BLOCK_SIZE = 8
 
 # Початкова перестановка (Initial Permutation, 64 -> 64 біти)
 IP = (
@@ -243,7 +246,7 @@ def left_rotate_28(value: int, shift: int) -> int:
 
 def generate_subkeys(key_bytes: bytes) -> list[int]:
     """Генерує 16 48-бітових раундових підключів із 8-байтового ключа DES."""
-    if len(key_bytes) != 8:
+    if len(key_bytes) != BLOCK_SIZE:
         raise ValueError("Ключ DES повинен мати довжину рівно 8 байтів.")
 
     key_int = int.from_bytes(key_bytes, "big")
@@ -278,7 +281,7 @@ def feistel(right: int, subkey: int) -> int:
 
 def des_process_block(block: bytes, subkeys: list[int], decrypt: bool = False) -> bytes:
     """Шифрує або розшифровує один 8-байтовий блок за допомогою 16 раундів Фейстеля."""
-    if len(block) != 8:
+    if len(block) != BLOCK_SIZE:
         raise ValueError("Розмір блоку DES повинен становити 8 байтів.")
 
     block_int = int.from_bytes(block, "big")
@@ -294,7 +297,7 @@ def des_process_block(block: bytes, subkeys: list[int], decrypt: bool = False) -
     # Фінальний обмін половин (R16 || L16) перед перестановкою FP
     preoutput = (right << 32) | left
     cipher_int = permute(preoutput, FP, 64)
-    return cipher_int.to_bytes(8, "big")
+    return cipher_int.to_bytes(BLOCK_SIZE, "big")
 
 
 def des_encrypt_block(block: bytes, subkeys: list[int]) -> bytes:
@@ -305,8 +308,96 @@ def des_decrypt_block(block: bytes, subkeys: list[int]) -> bytes:
     return des_process_block(block, subkeys, decrypt=True)
 
 
+def xor_bytes(a: bytes, b: bytes) -> bytes:
+    """Виконує побайтовий XOR двох послідовностей однакової довжини."""
+    if len(a) != len(b):
+        raise ValueError("Довжини блоків для XOR повинні збігатися.")
+    return bytes(x ^ y for x, y in zip(a, b))
+
+
+def pad_pkcs7(data: bytes, block_size: int = BLOCK_SIZE) -> bytes:
+    """
+    Доповнює байти за стандартом PKCS#7 до кратності block_size.
+    Якщо довжина кратна 8, додає повний блок 08 08 08 08 08 08 08 08.
+    """
+    pad_len = block_size - (len(data) % block_size)
+    return data + bytes([pad_len]) * pad_len
+
+
+def unpad_pkcs7(padded_data: bytes, block_size: int = BLOCK_SIZE) -> bytes:
+    """Перевіряє та знімає доповнення PKCS#7 з розшифрованих байтів."""
+    if not padded_data or len(padded_data) % block_size != 0:
+        raise ValueError("Некоректна довжина розшифрованих даних для PKCS#7.")
+
+    pad_len = padded_data[-1]
+    if pad_len < 1 or pad_len > block_size:
+        raise ValueError(
+            "Помилка розшифрування: некоректне значення доповнення PKCS#7 (невірний ключ або пошкоджений файл)."
+        )
+
+    if any(byte != pad_len for byte in padded_data[-pad_len:]):
+        raise ValueError(
+            "Помилка розшифрування: пошкоджені байти доповнення PKCS#7 (невірний ключ або пошкоджений файл)."
+        )
+
+    return padded_data[:-pad_len]
+
+
+def cbc_encrypt_raw(plaintext: bytes, key_bytes: bytes, iv: bytes) -> bytes:
+    """Шифрує довільні байти у режимі DES-CBC із заданим 8-байтовим IV (повертає лише шифротекст)."""
+    if len(iv) != BLOCK_SIZE:
+        raise ValueError("Вектор ініціалізації IV повинен мати довжину 8 байтів.")
+
+    subkeys = generate_subkeys(key_bytes)
+    padded = pad_pkcs7(plaintext, BLOCK_SIZE)
+
+    prev_block = iv
+    cipher_chunks: list[bytes] = []
+    for offset in range(0, len(padded), BLOCK_SIZE):
+        block = padded[offset : offset + BLOCK_SIZE]
+        xored = xor_bytes(block, prev_block)
+        cipher_block = des_encrypt_block(xored, subkeys)
+        cipher_chunks.append(cipher_block)
+        prev_block = cipher_block
+
+    return b"".join(cipher_chunks)
+
+
+def encrypt_bytes_cbc(plaintext: bytes, key_bytes: bytes) -> bytes:
+    """Шифрує дані у режимі DES-CBC з випадковим IV: повертає IV (8 байтів) || шифротекст."""
+    iv = os.urandom(BLOCK_SIZE)
+    ciphertext = cbc_encrypt_raw(plaintext, key_bytes, iv)
+    return iv + ciphertext
+
+
+def decrypt_bytes_cbc(ciphertext_with_iv: bytes, key_bytes: bytes) -> bytes:
+    """Розшифровує дані формату IV (8 байтів) || шифротекст у режимі DES-CBC."""
+    if len(ciphertext_with_iv) < BLOCK_SIZE * 2:
+        raise ValueError(
+            "Зашифрований файл занадто короткий: очікується щонайменше 8 байтів IV та 8 байтів шифротексту."
+        )
+    if (len(ciphertext_with_iv) - BLOCK_SIZE) % BLOCK_SIZE != 0:
+        raise ValueError(
+            "Некоректний розмір зашифрованого файлу: довжина шифротексту не кратна 8 байтам."
+        )
+
+    iv = ciphertext_with_iv[:BLOCK_SIZE]
+    ciphertext = ciphertext_with_iv[BLOCK_SIZE:]
+    subkeys = generate_subkeys(key_bytes)
+
+    prev_block = iv
+    plain_chunks: list[bytes] = []
+    for offset in range(0, len(ciphertext), BLOCK_SIZE):
+        cipher_block = ciphertext[offset : offset + BLOCK_SIZE]
+        decrypted_block = des_decrypt_block(cipher_block, subkeys)
+        plain_chunks.append(xor_bytes(decrypted_block, prev_block))
+        prev_block = cipher_block
+
+    return unpad_pkcs7(b"".join(plain_chunks), BLOCK_SIZE)
+
+
 def run_nist_self_test() -> None:
-    """Перевіряє ядро DES на тест-векторах NIST та відхилення слабких/напівслабких ключів."""
+    """Перевіряє ядро DES, валідацію ключів, PKCS#7 та CBC на еталонних векторах."""
     vectors = [
         (
             "133457799BBCDFF1",
@@ -335,7 +426,7 @@ def run_nist_self_test() -> None:
                 f"отримано {decrypted.hex().upper()}"
             )
 
-    # Перевірка, що всі 4 слабкі та 12 напівслабких ключів відхиляються
+    # Перевірка відхилення 4 слабких та 12 напівслабких ключів
     for bad_key in WEAK_KEYS_HEX | SEMI_WEAK_KEYS_HEX:
         try:
             validate_and_parse_key(bad_key, warn_parity=False)
@@ -343,10 +434,22 @@ def run_nist_self_test() -> None:
             continue
         raise AssertionError(f"Слабкий/напівслабкий ключ {bad_key} не було відхилено.")
 
+    # Перевірка PKCS#7 (включно з даними довжиною, кратною 8 байтам)
+    assert pad_pkcs7(b"12345678") == b"12345678" + b"\x08" * 8
+    assert unpad_pkcs7(b"12345678" + b"\x08" * 8) == b"12345678"
+    assert pad_pkcs7(b"") == b"\x08" * 8
+
+    # Перевірка циклу шифрування/розшифрування DES-CBC
+    test_key = validate_and_parse_key("133457799BBCDFF1", warn_parity=False)
+    sample_data = "Привіт, DES-CBC! Довільні байти: \x00\xff\x10\x80".encode("utf-8")
+    encrypted_blob = encrypt_bytes_cbc(sample_data, test_key)
+    assert len(encrypted_blob) == 8 + len(pad_pkcs7(sample_data))
+    assert decrypt_bytes_cbc(encrypted_blob, test_key) == sample_data
+
 
 def cmd_test(_: argparse.Namespace) -> int:
     run_nist_self_test()
-    print("NIST DES test vectors & weak-key checks: OK")
+    print("NIST DES, weak-key, PKCS#7 & CBC tests: OK")
     return 0
 
 
@@ -357,13 +460,27 @@ def cmd_check_key(args: argparse.Namespace) -> int:
 
 
 def cmd_enc(args: argparse.Namespace) -> int:
-    validate_and_parse_key(args.key_hex)
-    raise NotImplementedError("Шифрування CBC буде додано")
+    key_bytes = validate_and_parse_key(args.key_hex)
+    with open(args.input_file, "rb") as f_in:
+        plaintext = f_in.read()
+
+    encrypted = encrypt_bytes_cbc(plaintext, key_bytes)
+
+    with open(args.output_file, "wb") as f_out:
+        f_out.write(encrypted)
+    return 0
 
 
 def cmd_dec(args: argparse.Namespace) -> int:
-    validate_and_parse_key(args.key_hex)
-    raise NotImplementedError("Розшифрування CBC буде додано")
+    key_bytes = validate_and_parse_key(args.key_hex)
+    with open(args.input_file, "rb") as f_in:
+        ciphertext_with_iv = f_in.read()
+
+    decrypted = decrypt_bytes_cbc(ciphertext_with_iv, key_bytes)
+
+    with open(args.output_file, "wb") as f_out:
+        f_out.write(decrypted)
+    return 0
 
 
 def cmd_mac(args: argparse.Namespace) -> int:
@@ -387,8 +504,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    # test (вбудована самоперевірка ядра DES та слабких ключів)
-    p_test = subparsers.add_parser("test", help="Запустити самоперевірку ядра DES (NIST)")
+    # test (вбудована самоперевірка ядра DES, ключів, PKCS#7 та CBC)
+    p_test = subparsers.add_parser("test", help="Запустити самоперевірку DES, ключів та CBC")
     p_test.set_defaults(func=cmd_test)
 
     # check-key KEYHEX
