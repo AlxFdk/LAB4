@@ -4,6 +4,8 @@ CLI-утиліта для симетричного шифрування DES (р�
 """
 
 import argparse
+import getpass
+import hmac
 import os
 import string
 import sys
@@ -184,11 +186,15 @@ SEMI_WEAK_KEYS_MASKED = frozenset(
 )
 
 
+def is_valid_hex_16(value: str) -> bool:
+    """Перевіряє, що рядок складається рівно з 16 шістнадцяткових символів."""
+    return len(value) == 16 and all(ch in string.hexdigits for ch in value)
+
+
 def check_odd_parity(key_bytes: bytes) -> list[int]:
     """Повертає 1-базовані номери байтів, у яких порушено непарну парність."""
     bad_bytes: list[int] = []
     for index, byte_val in enumerate(key_bytes, start=1):
-        # За стандартом DES кількість одиничних бітів у кожному байті має бути непарною
         if byte_val.bit_count() % 2 == 0:
             bad_bytes.append(index)
     return bad_bytes
@@ -201,7 +207,7 @@ def validate_and_parse_key(key_hex: str, warn_parity: bool = True) -> bytes:
     2) перевірка бітів непарної парності кожного байта (повідомлення при порушенні);
     3) відхилення 4 слабких і 12 напівслабких ключів.
     """
-    if len(key_hex) != 16 or any(ch not in string.hexdigits for ch in key_hex):
+    if not is_valid_hex_16(key_hex):
         raise ValueError(
             "Ключ повинен містити рівно 16 шістнадцяткових символів (0-9, A-F)."
         )
@@ -308,6 +314,34 @@ def des_decrypt_block(block: bytes, subkeys: list[int]) -> bytes:
     return des_process_block(block, subkeys, decrypt=True)
 
 
+def trace_des_block(
+    block: bytes, key_bytes: bytes
+) -> tuple[int, int, list[tuple[int, int, int, int]], bytes]:
+    """
+    Виконує покрокове шифрування 8-байтового блоку та повертає:
+    (L0, R0, список (номер_раунду, підключ_Ki, Li, Ri), шифроблок).
+    """
+    if len(block) != BLOCK_SIZE:
+        raise ValueError("Розмір блоку DES повинен становити 8 байтів.")
+
+    subkeys = generate_subkeys(key_bytes)
+    block_int = int.from_bytes(block, "big")
+    permuted = permute(block_int, IP, 64)
+
+    left = (permuted >> 32) & 0xFFFFFFFF
+    right = permuted & 0xFFFFFFFF
+    l0, r0 = left, right
+
+    rounds: list[tuple[int, int, int, int]] = []
+    for round_num, rk in enumerate(subkeys, start=1):
+        left, right = right, left ^ feistel(right, rk)
+        rounds.append((round_num, rk, left, right))
+
+    preoutput = (right << 32) | left
+    cipher_int = permute(preoutput, FP, 64)
+    return l0, r0, rounds, cipher_int.to_bytes(BLOCK_SIZE, "big")
+
+
 def xor_bytes(a: bytes, b: bytes) -> bytes:
     """Виконує побайтовий XOR двох послідовностей однакової довжини."""
     if len(a) != len(b):
@@ -396,21 +430,44 @@ def decrypt_bytes_cbc(ciphertext_with_iv: bytes, key_bytes: bytes) -> bytes:
     return unpad_pkcs7(b"".join(plain_chunks), BLOCK_SIZE)
 
 
+def compute_cbc_mac(data: bytes, key_bytes: bytes) -> bytes:
+    """
+    Обчислює 8-байтовий DES CBC-MAC:
+    - режим CBC з нульовим вектором ініціалізації (00 00 00 00 00 00 00 00);
+    - доповнення PKCS#7 (для даних довжиною, кратною 8, додається повний блок 0x08 * 8);
+    - повертає останній 8-байтовий блок шифротексту.
+    """
+    zero_iv = b"\x00" * BLOCK_SIZE
+    cbc_output = cbc_encrypt_raw(data, key_bytes, zero_iv)
+    return cbc_output[-BLOCK_SIZE:]
+
+
+def verify_cbc_mac(data: bytes, key_bytes: bytes, expected_tag_hex: str) -> bool:
+    """Перевіряє CBC-MAC у константному часі."""
+    if not is_valid_hex_16(expected_tag_hex):
+        raise ValueError(
+            "MAC-тег повинен містити рівно 16 шістнадцяткових символів (0-9, A-F)."
+        )
+    actual_tag_hex = compute_cbc_mac(data, key_bytes).hex().lower()
+    return hmac.compare_digest(actual_tag_hex, expected_tag_hex.lower())
+
+
 def run_nist_self_test() -> None:
-    """Перевіряє ядро DES, валідацію ключів, PKCS#7 та CBC на еталонних векторах."""
-    vectors = [
+    """Перевіряє всі 5 тестових векторів розділу 2, валідацію ключів, PKCS#7, CBC та CBC-MAC."""
+    # Вектор 1 і Вектор 2 (один блок DES)
+    single_block_vectors = [
         (
             "133457799BBCDFF1",
             bytes.fromhex("0123456789ABCDEF"),
             bytes.fromhex("85E813540F0AB405"),
         ),
         (
-            "0E329232EA6D0D73",
-            bytes.fromhex("8787878787878787"),
-            bytes.fromhex("0000000000000000"),
+            "0123456789ABCDEF",
+            b"Now is t",
+            bytes.fromhex("3FA40E8A984D4815"),
         ),
     ]
-    for key_hex, plaintext, expected_ciphertext in vectors:
+    for key_hex, plaintext, expected_ciphertext in single_block_vectors:
         key = validate_and_parse_key(key_hex, warn_parity=False)
         subkeys = generate_subkeys(key)
         ciphertext = des_encrypt_block(plaintext, subkeys)
@@ -426,6 +483,24 @@ def run_nist_self_test() -> None:
                 f"отримано {decrypted.hex().upper()}"
             )
 
+    # Вектор 3: Ланцюжок CBC (FIPS 81), IV = 1234567890ABCDEF
+    fips81_key = validate_and_parse_key("0123456789ABCDEF", warn_parity=False)
+    fips81_iv = bytes.fromhex("1234567890ABCDEF")
+    fips81_msg = b"Now is the time for all "
+    expected_cbc_prefix = bytes.fromhex(
+        "E5C7CDDE872BF27C43E934008C389C0F683788499A7C05F6"
+    )
+    cbc_cipher = cbc_encrypt_raw(fips81_msg, fips81_key, fips81_iv)
+    assert len(cbc_cipher) == 32  # 24 байти даних + 8 байтів блоку доповнення PKCS#7
+    assert cbc_cipher[:24] == expected_cbc_prefix
+    assert decrypt_bytes_cbc(fips81_iv + cbc_cipher, fips81_key) == fips81_msg
+
+    # Вектор 4: MAC для ASCII "Now is the time for all "
+    assert compute_cbc_mac(fips81_msg, fips81_key).hex().upper() == "11B27D834A55577B"
+
+    # Вектор 5: MAC порожнього файлу
+    assert compute_cbc_mac(b"", fips81_key).hex().upper() == "086F9A1D74C94D4E"
+
     # Перевірка відхилення 4 слабких та 12 напівслабких ключів
     for bad_key in WEAK_KEYS_HEX | SEMI_WEAK_KEYS_HEX:
         try:
@@ -434,22 +509,94 @@ def run_nist_self_test() -> None:
             continue
         raise AssertionError(f"Слабкий/напівслабкий ключ {bad_key} не було відхилено.")
 
-    # Перевірка PKCS#7 (включно з даними довжиною, кратною 8 байтам)
-    assert pad_pkcs7(b"12345678") == b"12345678" + b"\x08" * 8
-    assert unpad_pkcs7(b"12345678" + b"\x08" * 8) == b"12345678"
-    assert pad_pkcs7(b"") == b"\x08" * 8
-
-    # Перевірка циклу шифрування/розшифрування DES-CBC
-    test_key = validate_and_parse_key("133457799BBCDFF1", warn_parity=False)
+    # Перевірка повного циклу Encrypt-then-MAC з двома різними ключами
+    k_enc = validate_and_parse_key("133457799BBCDFF1", warn_parity=False)
+    k_mac = validate_and_parse_key("0E329232EA6D0D73", warn_parity=False)
     sample_data = "Привіт, DES-CBC! Довільні байти: \x00\xff\x10\x80".encode("utf-8")
-    encrypted_blob = encrypt_bytes_cbc(sample_data, test_key)
-    assert len(encrypted_blob) == 8 + len(pad_pkcs7(sample_data))
-    assert decrypt_bytes_cbc(encrypted_blob, test_key) == sample_data
+
+    encrypted_blob = encrypt_bytes_cbc(sample_data, k_enc)
+    tag_hex = compute_cbc_mac(encrypted_blob, k_mac).hex().upper()
+    assert verify_cbc_mac(encrypted_blob, k_mac, tag_hex) is True
+
+    tampered = bytearray(encrypted_blob)
+    tampered[-1] ^= 0x01
+    assert verify_cbc_mac(bytes(tampered), k_mac, tag_hex) is False
+    assert decrypt_bytes_cbc(encrypted_blob, k_enc) == sample_data
+
+
+def execute_enc(key_hex: str, input_file: str, output_file: str) -> int:
+    key_bytes = validate_and_parse_key(key_hex)
+    with open(input_file, "rb") as f_in:
+        plaintext = f_in.read()
+
+    encrypted = encrypt_bytes_cbc(plaintext, key_bytes)
+
+    with open(output_file, "wb") as f_out:
+        f_out.write(encrypted)
+    return 0
+
+
+def execute_dec(key_hex: str, input_file: str, output_file: str) -> int:
+    key_bytes = validate_and_parse_key(key_hex)
+    with open(input_file, "rb") as f_in:
+        ciphertext_with_iv = f_in.read()
+
+    decrypted = decrypt_bytes_cbc(ciphertext_with_iv, key_bytes)
+
+    with open(output_file, "wb") as f_out:
+        f_out.write(decrypted)
+    return 0
+
+
+def execute_mac(key_hex: str, input_file: str) -> int:
+    key_bytes = validate_and_parse_key(key_hex)
+    with open(input_file, "rb") as f_in:
+        data = f_in.read()
+
+    tag = compute_cbc_mac(data, key_bytes)
+    print(tag.hex().upper())
+    return 0
+
+
+def execute_verify(key_hex: str, input_file: str, tag_hex: str) -> int:
+    key_bytes = validate_and_parse_key(key_hex)
+    with open(input_file, "rb") as f_in:
+        data = f_in.read()
+
+    if verify_cbc_mac(data, key_bytes, tag_hex):
+        print("OK")
+        return 0
+
+    print("FAIL")
+    return 1
 
 
 def cmd_test(_: argparse.Namespace) -> int:
     run_nist_self_test()
-    print("NIST DES, weak-key, PKCS#7 & CBC tests: OK")
+    print("All 5 test vectors, weak-key, PKCS#7, CBC & CBC-MAC checks: OK")
+    return 0
+
+
+def cmd_trace(args: argparse.Namespace) -> int:
+    key_bytes = validate_and_parse_key(args.key_hex, warn_parity=True)
+    if not is_valid_hex_16(args.block_hex):
+        raise ValueError(
+            "Вхідний блок повинен містити рівно 16 шістнадцяткових символів (8 байтів)."
+        )
+
+    block_bytes = bytes.fromhex(args.block_hex)
+    l0, r0, rounds, ciphertext = trace_des_block(block_bytes, key_bytes)
+
+    print(f"Key        : {key_bytes.hex().upper()}")
+    print(f"Plaintext  : {block_bytes.hex().upper()}")
+    print(f"After IP   : L0 = {l0:08X}   R0 = {r0:08X}")
+    print("-" * 52)
+    print(f"{'Round':<6} | {'Subkey Ki (48-bit)':<18} | {'Li':<8} | {'Ri':<8}")
+    print("-" * 52)
+    for round_num, rk, left, right in rounds:
+        print(f"{round_num:<6} | {rk:012X}       | {left:08X} | {right:08X}")
+    print("-" * 52)
+    print(f"Ciphertext : {ciphertext.hex().upper()}")
     return 0
 
 
@@ -460,41 +607,49 @@ def cmd_check_key(args: argparse.Namespace) -> int:
 
 
 def cmd_enc(args: argparse.Namespace) -> int:
-    key_bytes = validate_and_parse_key(args.key_hex)
-    with open(args.input_file, "rb") as f_in:
-        plaintext = f_in.read()
-
-    encrypted = encrypt_bytes_cbc(plaintext, key_bytes)
-
-    with open(args.output_file, "wb") as f_out:
-        f_out.write(encrypted)
-    return 0
+    return execute_enc(args.key_hex, args.input_file, args.output_file)
 
 
 def cmd_dec(args: argparse.Namespace) -> int:
-    key_bytes = validate_and_parse_key(args.key_hex)
-    with open(args.input_file, "rb") as f_in:
-        ciphertext_with_iv = f_in.read()
-
-    decrypted = decrypt_bytes_cbc(ciphertext_with_iv, key_bytes)
-
-    with open(args.output_file, "wb") as f_out:
-        f_out.write(decrypted)
-    return 0
+    return execute_dec(args.key_hex, args.input_file, args.output_file)
 
 
 def cmd_mac(args: argparse.Namespace) -> int:
-    validate_and_parse_key(args.key_hex)
-    raise NotImplementedError("Обчислення CBC-MAC буде додано")
+    return execute_mac(args.key_hex, args.input_file)
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
-    validate_and_parse_key(args.key_hex)
-    raise NotImplementedError("Перевірка CBC-MAC буде додана")
+    return execute_verify(args.key_hex, args.input_file, args.tag_hex)
 
 
-def cmd_interactive(args: argparse.Namespace) -> int:
-    raise NotImplementedError("Інтерактивний режим буде додано")
+def cmd_interactive(_: argparse.Namespace) -> int:
+    print("=== Інтерактивний режим DES-CBC / CBC-MAC ===")
+    mode = input("Оберіть режим (enc / dec / mac / verify): ").strip().lower()
+    if mode not in {"enc", "dec", "mac", "verify"}:
+        raise ValueError("Невідомий режим. Доступні варіанти: enc, dec, mac, verify.")
+
+    key_hex = getpass.getpass("Введіть ключ (16 hex-символів, введення приховано): ").strip()
+    validate_and_parse_key(key_hex)
+
+    input_file = input("Шлях до вхідного файлу: ").strip()
+
+    if mode == "enc":
+        output_file = input("Шлях до вихідного зашифрованого файлу: ").strip()
+        code = execute_enc(key_hex, input_file, output_file)
+        print(f"Файл успішно зашифровано у: {output_file}")
+        return code
+
+    if mode == "dec":
+        output_file = input("Шлях до вихідного розшифрованого файлу: ").strip()
+        code = execute_dec(key_hex, input_file, output_file)
+        print(f"Файл успішно розшифровано у: {output_file}")
+        return code
+
+    if mode == "mac":
+        return execute_mac(key_hex, input_file)
+
+    tag_hex = input("Очікуваний MAC-тег (16 hex-символів): ").strip()
+    return execute_verify(key_hex, input_file, tag_hex)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -504,9 +659,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    # test (вбудована самоперевірка ядра DES, ключів, PKCS#7 та CBC)
-    p_test = subparsers.add_parser("test", help="Запустити самоперевірку DES, ключів та CBC")
+    # test
+    p_test = subparsers.add_parser("test", help="Запустити самоперевірку всіх тестових векторів")
     p_test.set_defaults(func=cmd_test)
+
+    # trace [KEYHEX] [BLOCKHEX]
+    p_trace = subparsers.add_parser(
+        "trace",
+        help="Вивести 16 раундових ключів та значення L і R після кожного раунду DES",
+    )
+    p_trace.add_argument(
+        "key_hex",
+        nargs="?",
+        default="133457799BBCDFF1",
+        help="Ключ (16 hex-символів, за замовчуванням 133457799BBCDFF1)",
+    )
+    p_trace.add_argument(
+        "block_hex",
+        nargs="?",
+        default="0123456789ABCDEF",
+        help="Вхідний 8-байтовий блок (16 hex-символів, за замовчуванням 0123456789ABCDEF)",
+    )
+    p_trace.set_defaults(func=cmd_trace)
 
     # check-key KEYHEX
     p_chk = subparsers.add_parser("check-key", help="Перевірити формат, парність та стійкість ключа")
@@ -554,9 +728,6 @@ def main() -> int:
     args = parser.parse_args()
     try:
         return args.func(args)
-    except NotImplementedError as exc:
-        print(f"[INFO] {exc}", file=sys.stderr)
-        return 2
     except Exception as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
